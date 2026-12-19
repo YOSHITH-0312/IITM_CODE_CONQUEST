@@ -1,0 +1,235 @@
+    def choose_attack(self, rover: Rover, damage_assigned: Dict[int, int]) -> Optional[Rover]:
+        attack_range = self.cfg.get("attack_range", 1)
+        candidates = [
+            enemy for enemy in self.enemies
+            if self.manhattan(rover.pos, enemy.pos) <= attack_range
+            and enemy.hp - damage_assigned.get(enemy.id, 0) > 0
+        ]
+        if not candidates:
+            return None
+        my_atk = self.attack_power(rover)
+        turret_zone = self.cfg.get("turret_range", 2) + attack_range
+
+        def key(enemy: Rover) -> Tuple[int, int, int, int, int]:
+            rem_hp = enemy.hp - damage_assigned.get(enemy.id, 0)
+            lethal = 0 if rem_hp <= my_atk else 1
+            near_home = 0 if self.manhattan(enemy.pos, self.home) <= turret_zone else 1
+            return (lethal, near_home, rem_hp, -enemy.cargo, enemy.id)
+
+        target = min(candidates, key=key)
+        rem_hp = target.hp - damage_assigned.get(target.id, 0)
+        threatened = self.manhattan(target.pos, self.home) <= turret_zone
+        lethal = my_atk >= rem_hp
+        return target if rover.cls == "STANDARD" or threatened or lethal or rover.hp <= 25 else None
+
+    def _assign_attacks(self) -> Dict[int, int]:
+        atk_map: Dict[int, int] = {}
+        if not self.enemies or not self.rovers:
+            return atk_map
+        attack_range = self.cfg.get("attack_range", 1)
+        def_rad = max(8, (self.width + self.height) // 6)
+        bounty_pct = self.cfg.get("bounty_pct", 60) / 100.0
+
+        def enemy_key(e: Rover) -> Tuple[int, int, float, int, int]:
+            adj_dmg = sum(
+                self.attack_power(r) for r in self.rovers
+                if r.id not in atk_map and self.manhattan(r.pos, e.pos) <= attack_range
+            )
+            can_kill = 0 if adj_dmg >= e.hp else 1
+            near_home = 0 if self.manhattan(e.pos, self.home) <= def_rad else 1
+            val = float(e.cargo) + bounty_pct * self.cost(e.cls)
+            return (can_kill, near_home, -val, e.hp, e.id)
+
+        for e in sorted(self.enemies, key=enemy_key):
+            attackers = [
+                r for r in self.rovers
+                if r.id not in atk_map and self.manhattan(r.pos, e.pos) <= attack_range
+            ]
+            if not attackers:
+                continue
+            total_dmg = sum(self.attack_power(r) for r in attackers)
+            near_home = self.manhattan(e.pos, self.home) <= def_rad
+            if total_dmg >= e.hp:
+                attackers.sort(
+                    key=lambda r: (
+                        0 if r.cls == "STANDARD" else (2 if r.cls == "CARRIER" else 1),
+                        -self.attack_power(r),
+                        r.cargo,
+                        r.id,
+                    )
+                )
+                acc = 0
+                for r in attackers:
+                    if acc >= e.hp:
+                        break
+                    atk_map[r.id] = e.id
+                    acc += self.attack_power(r)
+            else:
+                for r in attackers:
+                    if r.cls == "STANDARD" or near_home or e.cargo >= 40 or r.hp <= 30:
+                        atk_map[r.id] = e.id
+        return atk_map
+
+    def _assign_carriers(self, far_thresh: float) -> Tuple[Dict[int, int], Set[int]]:
+        carriers = sorted((r for r in self.rovers if r.cls == "CARRIER"), key=lambda r: r.id)
+        if not carriers:
+            return {}, set()
+        candidates = [
+            r for r in self.rovers
+            if r.cls in ("MINER", "STANDARD")
+            and (r.cargo >= 20 or self._home_dist.get(r.pos, 0.0) > far_thresh)
+        ]
+        if not candidates:
+            return {}, set()
+        car_target: Dict[int, int] = {}
+        claimed_miners: Set[int] = set()
+        for c in carriers:
+            cap_c = self.capacity(c)
+            if c.cargo >= cap_c * 0.72:
+                continue
+            best_m: Optional[Rover] = None
+            best_sc = -1e9
+            for m in candidates:
+                if m.id in claimed_miners:
+                    continue
+                d = self.manhattan(c.pos, m.pos)
+                sc = (m.cargo + 15.0) / (d + 4.0)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_m = m
+            if best_m is not None:
+                car_target[c.id] = best_m.id
+                claimed_miners.add(best_m.id)
+        return car_target, claimed_miners
+
+    def _build_enemy_threat_set(self) -> Set[Coord]:
+        threat: Set[Coord] = set()
+        for e in self.enemies:
+            rad = 3 if e.cls == "STANDARD" else 1
+            ex, ey = e.pos
+            for dy in range(-rad, rad + 1):
+                rem = rad - abs(dy)
+                ny = ey + dy
+                if not (0 <= ny < self.height):
+                    continue
+                for dx in range(-rem, rem + 1):
+                    nx = ex + dx
+                    if 0 <= nx < self.width:
+                        threat.add((nx, ny))
+        return threat
+
+    def _commit_move(
+        self,
+        rover: Rover,
+        direction: str,
+        occupied_now: Set[Coord],
+        reserved: Set[Coord],
+        planned_from: Dict[Coord, Coord],
+    ) -> bool:
+        if rover.stuck:
+            return False
+        dx, dy = DIR_DELTA[direction]
+        entry = (rover.x + dx, rover.y + dy)
+        if not self.in_bounds(entry):
+            return False
+        if self._effective_tile(entry) in ("#", "H"):
+            return False
+        landing = self.portals.get(entry, entry)
+        if landing != entry and self._effective_tile(landing) in ("#", "H"):
+            return False
+        if entry in occupied_now or entry in reserved:
+            return False
+        if landing in occupied_now or landing in reserved:
+            return False
+        if planned_from.get(entry) == rover.pos or planned_from.get(landing) == rover.pos:
+            return False
+
+        occupied_now.discard(rover.pos)
+        reserved.add(entry)
+        reserved.add(landing)
+        planned_from[landing] = rover.pos
+        self.last_moves[rover.id] = (rover.pos, entry)
+        return True
+
+    def _step_toward_home(
+        self,
+        rover: Rover,
+        occupied_now: Set[Coord],
+        reserved: Set[Coord],
+        planned_from: Dict[Coord, Coord],
+        allow_vault: bool = True,
+        allow_danger: bool = False,
+    ) -> Optional[str]:
+        if rover.stuck:
+            return None
+        cur_d = self._home_dist.get(rover.pos, INF)
+        cands: List[Tuple[float, str]] = []
+        for d_name, dx, dy in DIRS:
+            entry = (rover.x + dx, rover.y + dy)
+            if not self.in_bounds(entry):
+                continue
+            sc = self._tile_step_cost(entry, allow_danger=allow_danger)
+            if sc >= INF:
+                continue
+            landing = self.portals.get(entry, entry)
+            if not allow_vault and landing == self.home:
+                continue
+            hd = self._home_dist.get(landing, INF)
+            if hd >= INF:
+                continue
+            cands.append((sc + hd, d_name))
+        cands.sort()
+        for val, d_name in cands:
+            if val > cur_d + 2.5 and cur_d < INF:
+                break
+            if self._commit_move(rover, d_name, occupied_now, reserved, planned_from):
+                return d_name
+        # Fallback: direct A* to deposit zone
+        dep_cells = self.deposit_cells(reserved | (occupied_now - {rover.pos}))
+        if not dep_cells:
+            dep_cells = self.deposit_cells(set())
+        if dep_cells:
+            target = min(dep_cells, key=lambda c: self._home_dist.get(c, self.manhattan(rover.pos, c)))
+            d_name = self._astar_dir(rover.pos, target, (occupied_now - {rover.pos}) | reserved, allow_danger=allow_danger)
+            if d_name is not None and self._commit_move(rover, d_name, occupied_now, reserved, planned_from):
+                return d_name
+        return None
+
+    def _move_to(
+        self,
+        rover: Rover,
+        goal: Coord,
+        occupied_now: Set[Coord],
+        reserved: Set[Coord],
+        planned_from: Dict[Coord, Coord],
+        allow_danger: bool = False,
+    ) -> Optional[str]:
+        if rover.stuck or rover.pos == goal:
+            return None
+        step_blocked = (occupied_now - {rover.pos}) | reserved
+        d_name = self._astar_dir(rover.pos, goal, step_blocked, allow_danger=allow_danger)
+        if d_name is not None and self._commit_move(rover, d_name, occupied_now, reserved, planned_from):
+            return d_name
+        # Greedy fallback if A* ran out of budget or path was temporarily blocked
+        cur_m = self.manhattan(rover.pos, goal)
+        cands: List[Tuple[float, str]] = []
+        prev_p = self.prev_pos.get(rover.id)
+        for dn, dx, dy in DIRS:
+            entry = (rover.x + dx, rover.y + dy)
+            if not self.in_bounds(entry):
+                continue
+            sc = self._tile_step_cost(entry, allow_danger=allow_danger)
+            if sc >= INF:
+                continue
+            landing = self.portals.get(entry, entry)
+            d = self.manhattan(landing, goal)
+            osc = 1.2 if landing == prev_p else 0.0
+            cands.append((d + sc * 0.05 + osc, dn))
+        cands.sort()
+        for d, dn in cands:
+            if d > cur_m + 1.5:
+                break
+            if self._commit_move(rover, dn, occupied_now, reserved, planned_from):
+                return dn
+        return None
+

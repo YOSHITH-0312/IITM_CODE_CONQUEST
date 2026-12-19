@@ -1,0 +1,218 @@
+class Bot:
+    def __init__(self, init_lines: List[str]) -> None:
+        if not init_lines or len(init_lines[0].split()) != 6 or init_lines[0].split()[0] != "INIT":
+            raise ValueError("invalid INIT header")
+        _, me, players, width, height, max_turns = init_lines[0].split()
+        self.me = int(me)
+        self.player_count = int(players)
+        self.width = int(width)
+        self.height = int(height)
+        self.max_turns = int(max_turns)
+        self.cfg: Dict[str, int] = {}
+        self.vaults: Dict[int, Coord] = {}
+        self._parse_init_body(init_lines[1:])
+        if self.me not in self.vaults:
+            raise ValueError("INIT is missing the current player's vault")
+        self.home = self.vaults[self.me]
+
+        # Persistent map & fog memory
+        self.tile: Dict[Coord, str] = {}
+        self.ore: Dict[Coord, int] = {}
+        self.coins: Dict[Coord, int] = {}
+        self.seen: Dict[Coord, int] = {}
+        self.portals: Dict[Coord, Coord] = {}
+        self.safe_cells: Set[Coord] = set()
+        self.scanned_cells: Set[Coord] = set()
+        self.suspected_mines: Set[Coord] = set()
+        self.inferred_tile: Dict[Coord, str] = {}
+        self.inferred_ore: Dict[Coord, int] = {}
+
+        # Symmetry inference validation (2P 180-deg / 4P 4-way)
+        self.sym_enabled = self._check_vault_symmetry()
+        self.sym_checked = 0
+        self.sym_mismatches = 0
+
+        # Mark vault spawn/safety zones (mines excluded within r^2 <= 16 in engine)
+        for vx, vy in self.vaults.values():
+            for dy in range(-4, 5):
+                for dx in range(-4, 5):
+                    if dx * dx + dy * dy <= 16:
+                        p = (vx + dx, vy + dy)
+                        if self.in_bounds(p):
+                            self.safe_cells.add(p)
+
+        # Dynamic per-turn & historical state
+        self.assignments: Dict[int, Coord] = {}
+        self.coin_claims: Dict[int, Coord] = {}
+        self.players: Dict[int, PlayerState] = {}
+        self.rovers: List[Rover] = []
+        self.enemies: List[Rover] = []
+        self.turn = 0
+        self.warnings: List[str] = []
+        self.last_moves: Dict[int, Tuple[Coord, Coord]] = {}
+        self.prev_pos: Dict[int, Coord] = {}
+        self.temp_penalties: Dict[Coord, Tuple[int, float]] = {}
+        self.known_rover_ids: Set[int] = set()
+        self.death_turns: List[int] = []
+        self.enemy_std_history: List[Tuple[int, int]] = []
+        self.prev_bank: Optional[int] = None
+        self.spent_last = 0
+        self.avg_income = 0.0
+        self.scans_done = 0
+        self.scouts_spawned = 0
+        self.last_scan_turn = -100
+        self.enemy_near_home_turns = 0
+        self.enemy_raider_turns = 0
+        self.enemy_aggressive = False
+
+        # Cached turn fields
+        self._home_dist: Dict[Coord, float] = {}
+        self._turret_danger: Set[Coord] = set()
+        self._turn_start = 0.0
+        self._turn_deadline = 0.0
+        self._scan_spent_this_turn = 0
+
+    def _parse_init_body(self, lines: List[str]) -> None:
+        i = 0
+        while i < len(lines):
+            parts = lines[i].split()
+            i += 1
+            if not parts:
+                continue
+            head = parts[0].upper()
+            if head == "CONFIG":
+                count = int(parts[1])
+                for row in lines[i:i + count]:
+                    kv = row.split()
+                    if len(kv) >= 2:
+                        self.cfg[kv[0]] = int(kv[1])
+                i += count
+            elif head == "VAULTS":
+                count = int(parts[1])
+                for row in lines[i:i + count]:
+                    vals = row.split()
+                    if len(vals) >= 3:
+                        player, x, y = map(int, vals[:3])
+                        self.vaults[player] = (x, y)
+                i += count
+
+    def _orbit(self, pos: Coord) -> List[Coord]:
+        x, y = pos
+        w, h = self.width, self.height
+        if self.player_count == 4:
+            return [(x, y), (w - 1 - x, y), (w - 1 - x, h - 1 - y), (x, h - 1 - y)]
+        return [(x, y), (w - 1 - x, h - 1 - y)]
+
+    def _check_vault_symmetry(self) -> bool:
+        if self.player_count not in (2, 4) or len(self.vaults) != self.player_count:
+            return False
+        v0 = self.vaults.get(0)
+        if v0 is None:
+            return False
+        expected = self._orbit(v0)
+        return all(self.vaults.get(p) == expected[p] for p in range(self.player_count))
+
+    def read_turn(self, lines: List[str]) -> None:
+        if not lines or len(lines[0].split()) < 2 or lines[0].split()[0] != "TURN":
+            raise ValueError("invalid TURN header")
+        self.turn = int(lines[0].split()[1])
+        self.players = {}
+        self.rovers = []
+        self.enemies = []
+        self.warnings = []
+        i = 1
+        while i < len(lines):
+            parts = lines[i].split()
+            i += 1
+            if not parts:
+                continue
+            section = parts[0].upper()
+            count = int(parts[1]) if len(parts) > 1 else 0
+            rows = lines[i:i + count]
+            i += count
+            if section == "PLAYERS":
+                for row in rows:
+                    values = list(map(int, row.split()))
+                    if len(values) >= 3:
+                        player, bank, alive = values[:3]
+                        self.players[player] = PlayerState(bank, alive, dict(zip(UPGRADES, values[3:])))
+            elif section == "ROVERS":
+                for row in rows:
+                    toks = row.split()
+                    if len(toks) < 8:
+                        continue
+                    rid, owner, x, y, hp, cargo, cls, stuck = toks[:8]
+                    rover = Rover(
+                        int(rid), int(owner), int(x), int(y), int(hp), int(cargo),
+                        cls.upper(), stuck == "1",
+                    )
+                    (self.rovers if rover.owner == self.me else self.enemies).append(rover)
+            elif section == "CELLS":
+                for row in rows:
+                    toks = row.split()
+                    if len(toks) < 5:
+                        continue
+                    x, y, terrain, ore_s, coins_s = toks[:5]
+                    pos = (int(x), int(y))
+                    ore_v = int(ore_s)
+                    coins_v = int(coins_s)
+                    if self.sym_enabled and pos not in self.tile and pos in self.inferred_tile:
+                        self.sym_checked += 1
+                        inf_t = self.inferred_tile[pos]
+                        if inf_t != terrain and not (terrain == "H" and inf_t == "."):
+                            self.sym_mismatches += 1
+                    self.tile[pos] = terrain
+                    self.ore[pos] = ore_v
+                    self.coins[pos] = coins_v
+                    self.seen[pos] = self.turn
+                    self.inferred_tile.pop(pos, None)
+                    self.inferred_ore.pop(pos, None)
+                    if terrain != "H":
+                        self.suspected_mines.discard(pos)
+                    else:
+                        self.safe_cells.add(pos)
+                    if self.sym_enabled:
+                        for m in self._orbit(pos):
+                            if m == pos or m in self.tile:
+                                continue
+                            if terrain == "H":
+                                if m not in self.safe_cells:
+                                    self.suspected_mines.add(m)
+                            else:
+                                self.inferred_tile[m] = terrain
+                                if m not in self.seen:
+                                    self.inferred_ore[m] = ore_v
+            elif section == "PORTALS":
+                for row in rows:
+                    vals = row.split()
+                    if len(vals) >= 4:
+                        ax, ay, bx, by = map(int, vals[:4])
+                        a, b = (ax, ay), (bx, by)
+                        self.portals[a] = b
+                        self.portals[b] = a
+                        self.tile.setdefault(a, "P")
+                        self.tile.setdefault(b, "P")
+                        self.safe_cells.add(a)
+                        self.safe_cells.add(b)
+                        self.suspected_mines.discard(a)
+                        self.suspected_mines.discard(b)
+            elif section == "WARNINGS":
+                self.warnings = rows
+
+        if self.sym_enabled and self.sym_checked >= 25 and self.sym_mismatches > 0.05 * self.sym_checked:
+            self.sym_enabled = False
+            self.inferred_tile.clear()
+            self.inferred_ore.clear()
+            self.suspected_mines.clear()
+
+        # Mark cells passively sensed by vault / rovers as safe if no mine was shown
+        self._update_sensed_safe()
+        self._update_tracking()
+
+        living_ids = {rover.id for rover in self.rovers}
+        self.assignments = {
+            rid: pos for rid, pos in self.assignments.items()
+            if rid in living_ids and self.ore.get(pos, 0) > 0 and self.tile.get(pos) not in ("#", "H")
+        }
+        self.coin_claims.clear()
+

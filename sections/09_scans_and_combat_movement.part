@@ -1,0 +1,103 @@
+    def _want_scan(self, rover: Rover, target: Optional[Coord] = None) -> bool:
+        scan_cost = self.cfg.get("scan_cost", 25)
+        scan_rad = self.cfg.get("scan_radius", 6)
+        if scan_rad <= 0:
+            return False
+        turns_left = self.max_turns - self.turn
+        early = self.turn <= 45 and self.scans_done < 2
+        if turns_left < (30 if early else 40):
+            return False
+        cooldown = 4 if rover.cls == "SCOUT" else 8
+        if self.turn - self.last_scan_turn < cooldown:
+            return False
+        if self.scans_done >= 14:
+            return False
+        reserve = 25 if early else 75
+        if self.bank() - self._scan_spent_this_turn < scan_cost + reserve:
+            return False
+        if self.manhattan(rover.pos, self.home) <= max(4, scan_rad - 1):
+            return False
+        if rover.cls != "SCOUT" and target is None:
+            return False
+        check_pos = target if target is not None else rover.pos
+        if check_pos in self.scanned_cells:
+            return False
+        if rover.cls != "SCOUT" and check_pos in self.safe_cells:
+            return False
+        return True
+
+    def _mark_scanned(self, center: Coord) -> None:
+        sr = self.cfg.get("scan_radius", 6)
+        lim = sr * sr + sr
+        cx, cy = center
+        for dy in range(-sr, sr + 1):
+            ny = cy + dy
+            if not (0 <= ny < self.height):
+                continue
+            for dx in range(-sr, sr + 1):
+                if dx * dx + dy * dy <= lim:
+                    nx = cx + dx
+                    if 0 <= nx < self.width:
+                        p = (nx, ny)
+                        self.scanned_cells.add(p)
+                        self.safe_cells.add(p)
+                        if self.tile.get(p) != "H":
+                            self.suspected_mines.discard(p)
+
+    def _standard_combat_move(
+        self,
+        rover: Rover,
+        occupied_now: Set[Coord],
+        reserved: Set[Coord],
+        planned_from: Dict[Coord, Coord],
+    ) -> Optional[str]:
+        if rover.stuck or not self.enemies:
+            return None
+        def_rad = max(8, (self.width + self.height) // 6)
+        # 1. Intercept enemies threatening home vault
+        threats = [e for e in self.enemies if self.manhattan(e.pos, self.home) <= def_rad]
+        if threats:
+            target_e = min(threats, key=lambda e: (self.manhattan(rover.pos, e.pos), e.hp))
+            if target_e.pos not in self._turret_danger:
+                return self._move_to(rover, target_e.pos, occupied_now, reserved, planned_from)
+
+        # 2. Local squad engagement when locally competitive
+        sq_rad = 9
+        nearby = [
+            e for e in self.enemies
+            if self.manhattan(rover.pos, e.pos) <= sq_rad and e.pos not in self._turret_danger
+        ]
+        if nearby:
+            target_e = min(nearby, key=lambda e: (self.manhattan(rover.pos, e.pos), e.hp))
+            allies_pow = sum(
+                self.attack_power(a) * a.hp
+                for a in self.rovers
+                if a.cls == "STANDARD" and self.manhattan(a.pos, target_e.pos) <= 5
+            )
+            foes_pow = sum(
+                self.class_attack_power(e.cls, self.players.get(e.owner, PlayerState(0, 1, {})).levels.get("WEAPON", 0)) * e.hp
+                for e in self.enemies
+                if self.manhattan(e.pos, target_e.pos) <= 6
+            )
+            if allies_pow >= 1.02 * foes_pow or self.manhattan(target_e.pos, self.home) <= def_rad // 2 + 2:
+                return self._move_to(rover, target_e.pos, occupied_now, reserved, planned_from)
+            if self.manhattan(rover.pos, target_e.pos) <= 3:
+                return self._step_toward_home(rover, occupied_now, reserved, planned_from)
+
+        # 3. Opportunistic raid on undefended enemy vault
+        turns_left = self.max_turns - self.turn
+        raid_rate = self.cfg.get("raid_rate", 25)
+        turret_dmg = self.cfg.get("turret_damage", 10)
+        if turns_left >= 25 and self.capacity(rover) - rover.cargo >= raid_rate and rover.hp > turret_dmg * 5:
+            for pid, ev in self.vaults.items():
+                if pid == self.me:
+                    continue
+                ps = self.players.get(pid)
+                if ps is not None and ps.bank < 120:
+                    continue
+                if self.manhattan(rover.pos, ev) <= 4 and not any(self.manhattan(e.pos, ev) <= 3 for e in self.enemies):
+                    if rover.pos == ev:
+                        return None
+                    return self._move_to(rover, ev, occupied_now, reserved, planned_from, allow_danger=True)
+        return None
+

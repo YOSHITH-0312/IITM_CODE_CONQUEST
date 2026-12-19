@@ -1,0 +1,92 @@
+    def _update_sensed_safe(self) -> None:
+        sources: List[Tuple[Coord, int]] = [(self.home, self.sense_radius("STANDARD"))]
+        for r in self.rovers:
+            sr = self.sense_radius(r.cls)
+            if sr > 0:
+                sources.append((r.pos, sr))
+        for (sx, sy), sr in sources:
+            if sr <= 0:
+                continue
+            lim = sr * sr + sr
+            for dy in range(-sr, sr + 1):
+                ny = sy + dy
+                if not (0 <= ny < self.height):
+                    continue
+                for dx in range(-sr, sr + 1):
+                    if dx * dx + dy * dy <= lim:
+                        nx = sx + dx
+                        if 0 <= nx < self.width:
+                            p = (nx, ny)
+                            self.safe_cells.add(p)
+                            if self.tile.get(p) != "H":
+                                self.suspected_mines.discard(p)
+
+    def _update_tracking(self) -> None:
+        if self.me in self.players:
+            bank = self.bank()
+            if self.prev_bank is not None:
+                delta = bank - self.prev_bank + self.spent_last
+                self.avg_income = 0.85 * self.avg_income + 0.15 * max(0, delta)
+            self.prev_bank = bank
+
+        living_ids = {r.id for r in self.rovers}
+        if self.known_rover_ids:
+            losses = len(self.known_rover_ids - living_ids)
+            if losses > 0:
+                self.death_turns.extend([self.turn] * losses)
+                if len(self.death_turns) > 80:
+                    self.death_turns = self.death_turns[-80:]
+        self.known_rover_ids = living_ids
+
+        # Process warnings (portal exit blocked, move bounce, etc.)
+        if self.warnings:
+            if self.turn <= 10 or self.turn % 25 == 0:
+                log(f"T{self.turn} warnings: {' | '.join(self.warnings[:3])}")
+            for w in self.warnings:
+                wl = w.lower()
+                parts = w.split()
+                rid = None
+                if len(parts) >= 2 and parts[0] in ("M", "A", "X", "T", "R"):
+                    try:
+                        rid = int(parts[1].rstrip(":"))
+                    except ValueError:
+                        rid = None
+                if rid is not None and rid in self.last_moves:
+                    src, dst = self.last_moves[rid]
+                    if "portal exit is blocked" in wl:
+                        landing = self.portals.get(dst, dst)
+                        self.temp_penalties[landing] = (self.turn + 2, 14.0)
+                    elif "blocked" in wl or "off the map" in wl:
+                        self.temp_penalties[dst] = (self.turn + 2, 6.0)
+
+        # Penalize unexpected move bounces if not stuck
+        rover_by_id = {r.id: r for r in self.rovers}
+        for rid, (src, dst) in self.last_moves.items():
+            r = rover_by_id.get(rid)
+            if r is not None and not r.stuck and r.pos == src and dst not in self.temp_penalties:
+                self.temp_penalties[dst] = (self.turn + 2, 4.0)
+
+        # Prune expired penalties
+        for k in [k for k, (exp, _) in self.temp_penalties.items() if exp < self.turn]:
+            del self.temp_penalties[k]
+
+        # Opponent aggression & standard peak tracking
+        estd = sum(1 for e in self.enemies if e.cls == "STANDARD")
+        self.enemy_std_history.append((self.turn, estd))
+        if len(self.enemy_std_history) > 80:
+            self.enemy_std_history = self.enemy_std_history[-80:]
+
+        def_rad = max(8, (self.width + self.height) // 6)
+        near_home = sum(1 for e in self.enemies if self.manhattan(e.pos, self.home) <= def_rad)
+        raiders = sum(1 for e in self.enemies if self.manhattan(e.pos, self.home) <= self.cfg.get("deposit_range", 1) + 2)
+        if near_home > 0:
+            self.enemy_near_home_turns += 1
+        if raiders > 0:
+            self.enemy_raider_turns += 1
+        self.enemy_aggressive = (
+            self.enemy_raider_turns >= 2
+            or (self.enemy_near_home_turns >= 4 and len(self.enemies) >= 2)
+            or self.recent_losses(40) >= 3
+        )
+
+    # ------------------------------------------------------------------ stats & config

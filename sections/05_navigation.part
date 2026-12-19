@@ -1,0 +1,207 @@
+    def in_bounds(self, pos: Coord) -> bool:
+        return 0 <= pos[0] < self.width and 0 <= pos[1] < self.height
+
+    @staticmethod
+    def manhattan(a: Coord, b: Coord) -> int:
+        return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+    # ------------------------------------------------------------------ navigation
+    def _effective_tile(self, pos: Coord) -> str:
+        t = self.tile.get(pos)
+        if t is not None:
+            return t
+        if pos in self.suspected_mines:
+            return "H"
+        return self.inferred_tile.get(pos, "?")
+
+    def _tile_step_cost(self, pos: Coord, allow_danger: bool = False) -> float:
+        t = self._effective_tile(pos)
+        if t in ("#", "H"):
+            return INF
+        if t == "~":
+            c = 2.0
+        elif t == "?":
+            c = 1.4 if pos in self.safe_cells else 2.8
+        else:
+            c = 1.0 if pos in self.safe_cells else 1.15
+        if not allow_danger and pos in self._turret_danger:
+            c += 35.0
+        pen = self.temp_penalties.get(pos)
+        if pen is not None and pen[0] >= self.turn:
+            c += pen[1]
+        return c
+
+    def _compute_turret_danger(self) -> None:
+        danger: Set[Coord] = set()
+        tr = self.cfg.get("turret_range", 2)
+        for pid, (vx, vy) in self.vaults.items():
+            if pid == self.me:
+                continue
+            ps = self.players.get(pid)
+            if ps is not None and ps.alive == 0:
+                continue
+            for dy in range(-tr, tr + 1):
+                rem = tr - abs(dy)
+                ny = vy + dy
+                if not (0 <= ny < self.height):
+                    continue
+                for dx in range(-rem, rem + 1):
+                    nx = vx + dx
+                    if 0 <= nx < self.width:
+                        danger.add((nx, ny))
+        self._turret_danger = danger
+
+    def _compute_home_field(self) -> None:
+        radius = self.cfg.get("deposit_range", 1)
+        dist: Dict[Coord, float] = {}
+        heap: List[Tuple[float, int, int]] = []
+        hx, hy = self.home
+        for dy in range(-radius, radius + 1):
+            rem = radius - abs(dy)
+            ny = hy + dy
+            if not (0 <= ny < self.height):
+                continue
+            for dx in range(-rem, rem + 1):
+                nx = hx + dx
+                if not (0 <= nx < self.width):
+                    continue
+                p = (nx, ny)
+                if self._effective_tile(p) in ("#", "H"):
+                    continue
+                # Slight preference for non-vault deposit cells so spawn tile stays clear
+                d0 = 1.2 if p == self.home else 0.0
+                dist[p] = d0
+                heapq.heappush(heap, (d0, ny, nx))
+
+        # Reverse Dijkstra: distance from any cell to deposit zone
+        # Edge u -> v costs step_cost(v); in reverse from v -> u, add step_cost(v)
+        # Wait: when stepping u -> v (or u -> portal_entry -> v), the mover pays step_cost(entry)!
+        # So reverse relax: from land, predecessor is u adjacent to entry (entry = portal_partner(land) or land).
+        reverse_portals = self.portals  # symmetric pairs
+        while heap:
+            d, y, x = heapq.heappop(heap)
+            land = (x, y)
+            if d > dist.get(land, INF):
+                continue
+            # Direct arrival onto land (or via portal partner onto land)
+            entries = [land]
+            if land in reverse_portals:
+                entries.append(reverse_portals[land])
+            for entry in entries:
+                sc = self._tile_step_cost(entry)
+                if sc >= INF:
+                    continue
+                nd = d + sc
+                ex, ey = entry
+                for _, dx, dy in DIRS:
+                    u = (ex + dx, ey + dy)
+                    if not self.in_bounds(u):
+                        continue
+                    if self._effective_tile(u) in ("#", "H"):
+                        continue
+                    if nd < dist.get(u, INF):
+                        dist[u] = nd
+                        heapq.heappush(heap, (nd, u[1], u[0]))
+        self._home_dist = dist
+
+    def route_map(self, start: Coord, blocked: Set[Coord]) -> Tuple[Dict[Coord, int], Dict[Coord, Optional[str]]]:
+        """Bounded weighted Dijkstra preserving integer costs (10/12/20) for compatibility & targeted queries."""
+        distances: Dict[Coord, int] = {start: 0}
+        first: Dict[Coord, Optional[str]] = {start: None}
+        queue: List[Tuple[int, int, int]] = [(0, start[1], start[0])]
+        expanded = 0
+        expansion_limit = min(self.width * self.height, 1536)
+        while queue and expanded < expansion_limit:
+            distance, y, x = heapq.heappop(queue)
+            pos = (x, y)
+            if distance != distances.get(pos):
+                continue
+            expanded += 1
+            for direction, dx, dy in DIRS:
+                entry = (x + dx, y + dy)
+                if not self.in_bounds(entry) or entry in blocked:
+                    continue
+                terrain = self.tile.get(entry, "?")
+                if terrain in ("#", "H") or entry in self.suspected_mines:
+                    continue
+                destination = self.portals.get(entry, entry)
+                if destination in blocked:
+                    continue
+                dest_terrain = self.tile.get(destination, "?")
+                if dest_terrain in ("#", "H") or destination in self.suspected_mines:
+                    continue
+                step = 20 if terrain == "~" else (12 if terrain == "?" else 10)
+                if entry in self._turret_danger or destination in self._turret_danger:
+                    step += 300
+                next_distance = distance + step
+                if next_distance < distances.get(destination, INF):
+                    distances[destination] = next_distance
+                    first[destination] = direction if pos == start else first[pos]
+                    heapq.heappush(queue, (next_distance, destination[1], destination[0]))
+        return distances, first
+
+    def _astar_dir(
+        self,
+        start: Coord,
+        goal: Coord,
+        step_blocked: Set[Coord],
+        allow_danger: bool = False,
+        max_exp: int = 900,
+    ) -> Optional[str]:
+        if start == goal:
+            return None
+        use_h = 0.0 if self.portals else 0.95
+        gx, gy = goal
+        best: Dict[Coord, float] = {start: 0.0}
+        first: Dict[Coord, Optional[str]] = {start: None}
+        heap: List[Tuple[float, float, int, int]] = [(0.0, 0.0, start[1], start[0])]
+        exp = 0
+        while heap and exp < max_exp:
+            if (exp & 63) == 0 and time.perf_counter() > self._turn_deadline:
+                break
+            _, gc, y, x = heapq.heappop(heap)
+            pos = (x, y)
+            if pos == goal:
+                return first[pos]
+            if gc > best.get(pos, INF):
+                continue
+            exp += 1
+            for direction, dx, dy in DIRS:
+                entry = (x + dx, y + dy)
+                if not self.in_bounds(entry):
+                    continue
+                sc = self._tile_step_cost(entry, allow_danger=allow_danger)
+                if sc >= INF:
+                    continue
+                if pos == start and entry in step_blocked:
+                    continue
+                land = self.portals.get(entry, entry)
+                if land != entry:
+                    if pos == start and land in step_blocked:
+                        continue
+                    lsc = self._tile_step_cost(land, allow_danger=allow_danger)
+                    if lsc >= INF:
+                        continue
+                # Avoid routing through currently occupied/claimed cells at depth >= 2 so rovers route around stationary miners
+                if entry != goal and pos != start and (entry in step_blocked or entry in self._enemy_cells):
+                    sc += 4.5
+                ng = gc + sc
+                if ng < best.get(land, INF):
+                    best[land] = ng
+                    first[land] = direction if pos == start else first[pos]
+                    h = use_h * (abs(land[0] - gx) + abs(land[1] - gy))
+                    heapq.heappush(heap, (ng + h, ng, land[1], land[0]))
+        return None
+
+    def deposit_cells(self, blocked: Set[Coord]) -> List[Coord]:
+        radius = self.cfg.get("deposit_range", 1)
+        return [
+            (x, y)
+            for x in range(max(0, self.home[0] - radius), min(self.width, self.home[0] + radius + 1))
+            for y in range(max(0, self.home[1] - radius), min(self.height, self.home[1] + radius + 1))
+            if abs(x - self.home[0]) + abs(y - self.home[1]) <= radius
+            and (x, y) not in blocked
+            and self._effective_tile((x, y)) not in ("#", "H")
+        ]
+
+    # ------------------------------------------------------------------ targeting & economy

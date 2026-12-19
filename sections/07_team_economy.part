@@ -1,0 +1,221 @@
+    def team_commands(self, planned_rover_commands: Optional[List[str]] = None) -> List[str]:
+        # Engine executes U (step 1) -> R (step 6) -> S (step 10), so reserve scan cost up front.
+        bank = max(0, self.bank() - self._scan_spent_this_turn)
+        reserve = self.cfg.get("spawn_cost", 100)
+        min_cost = min(self.cost(c) for c in CLASSES)
+        turns_left = self.max_turns - self.turn
+        commands: List[str] = []
+
+        alive = len(self.rovers)
+        counts = {c: 0 for c in CLASSES}
+        for r in self.rovers:
+            counts[r.cls] += 1
+        miners = counts["MINER"]
+        workers = [r for r in self.rovers if r.cls in ("MINER", "STANDARD")]
+
+        def_rad = max(8, (self.width + self.height) // 6)
+        enemies_near_home = any(self.manhattan(e.pos, self.home) <= def_rad for e in self.enemies)
+        d_avg = self._avg_ore_dist() if self._home_dist else max(5.0, (self.width + self.height) * 0.14)
+
+        # Keep emergency reserve only when fleet is at 1 rover (about to be eliminated)
+        emergency_reserve = min_cost if (alive <= 1 and turns_left > 15) else 0
+
+        # 1. Evaluate best economic or combat upgrade with payback horizon check
+        upgrade: Optional[str] = None
+        max_level = self.cfg.get("max_level", 3)
+
+        # Evaluate economic ROI of CARGO vs DRILL
+        best_eco_up: Optional[str] = None
+        best_eco_roi = 0.0
+        best_eco_cost = 0
+        want_save_eco_cost = 0
+        if len(workers) >= 2 and turns_left > 25:
+            for nm, stat_key, up_key in (("CARGO", "cargo", "up_cargo"), ("DRILL", "mine", "up_mine")):
+                lv = self.level(nm)
+                if lv >= max_level:
+                    continue
+                ucost = self.upgrade_cost(lv + 1)
+                gain = 0.0
+                for w in workers:
+                    pct = self.stat_percent(w.cls, stat_key) / 100.0
+                    dlt = self.cfg.get(up_key, 30 if nm == "CARGO" else 5) * pct
+                    cw = self.class_capacity(w.cls)
+                    rw = max(1, self.class_mining_rate(w.cls))
+                    g0 = cw / self._cycle_turns(cw, rw, d_avg)
+                    if nm == "DRILL":
+                        g1 = cw / self._cycle_turns(cw, rw + int(dlt), d_avg)
+                    else:
+                        g1 = (cw + int(dlt)) / self._cycle_turns(cw + int(dlt), rw, d_avg)
+                    gain += max(0.0, g1 - g0)
+                if nm == "CARGO":
+                    c_bonus = self.cfg.get("up_cargo", 30) * self.stat_percent("CARRIER", "cargo") / 100.0
+                    gain += counts["CARRIER"] * 0.90 * c_bonus / max(8.0, 2.0 * d_avg)
+                if gain * max(0, turns_left - 6) < 1.35 * ucost:
+                    continue
+                roi = gain / max(1, ucost)
+                if bank - emergency_reserve < ucost:
+                    if roi > 0.002 and ucost - bank <= 180:
+                        want_save_eco_cost = max(want_save_eco_cost, ucost)
+                    continue
+                if roi > best_eco_roi:
+                    best_eco_roi = roi
+                    best_eco_up = nm
+                    best_eco_cost = ucost
+
+        # Combat parity upgrade check (ARMOR / WEAPON)
+        combat_up: Optional[str] = None
+        combat_up_cost = 0
+        want_save_combat_cost = 0
+        ew = self.enemy_max_level("WEAPON")
+        ea = self.enemy_max_level("ARMOR")
+        a_lv = self.level("ARMOR")
+        w_lv = self.level("WEAPON")
+        target_w = min(max_level, ew + (1 if (self.enemy_std_peak(40) >= 4 and counts["STANDARD"] >= 3) else 0))
+        target_a = min(max_level, ea + (1 if (self.enemy_std_peak(40) >= 4 and counts["STANDARD"] >= 3) else 0))
+        if (enemies_near_home or self.recent_losses(40) >= 3) and counts["STANDARD"] >= 2:
+            target_a = min(max_level, max(target_a, a_lv + 1 if a_lv < 2 else a_lv))
+            target_w = min(max_level, max(target_w, w_lv + 1 if w_lv < 2 else w_lv))
+
+        urgent_combat = (
+            (ew > w_lv or ea > a_lv) and counts["STANDARD"] >= 3
+        ) or enemies_near_home or (self.recent_losses(40) >= 3 and counts["STANDARD"] >= 3)
+        if turns_left > 45 and (counts["STANDARD"] >= 2 or enemies_near_home):
+            cand_c = None
+            if target_w > w_lv and (w_lv <= a_lv):
+                cand_c = ("WEAPON", w_lv)
+            elif target_a > a_lv:
+                cand_c = ("ARMOR", a_lv)
+            elif target_w > w_lv:
+                cand_c = ("WEAPON", w_lv)
+            if cand_c is not None:
+                ucost = self.upgrade_cost(cand_c[1] + 1)
+                if bank - emergency_reserve >= ucost:
+                    combat_up = cand_c[0]
+                    combat_up_cost = ucost
+                elif (ew > w_lv or ea > a_lv) and ucost - bank <= 240:
+                    want_save_combat_cost = ucost
+
+        if combat_up is not None and (urgent_combat or best_eco_up is None):
+            upgrade = combat_up
+            bank -= combat_up_cost
+            commands.append("U " + upgrade)
+        elif best_eco_up is not None:
+            cap_m = self.class_capacity("MINER")
+            rate_m = max(1, self.class_mining_rate("MINER"))
+            gain_m = cap_m / self._cycle_turns(cap_m, rate_m, d_avg)
+            spawn_roi = gain_m / max(1, self.cost("MINER"))
+            if miners < 2 and best_eco_roi < spawn_roi * 1.35:
+                upgrade = None
+            else:
+                upgrade = best_eco_up
+                bank -= best_eco_cost
+                commands.append("U " + upgrade)
+        elif combat_up is not None and turns_left > 55 and counts["STANDARD"] >= 3:
+            upgrade = combat_up
+            bank -= combat_up_cost
+            commands.append("U " + upgrade)
+
+        # 2. Spawn decision
+        if alive >= self.cfg.get("max_rovers", 40):
+            return commands
+        if self._home_occupied_after_moves(planned_rover_commands):
+            return commands
+        if turns_left <= 10:
+            return commands
+
+        if alive == 0:
+            for cls in ("SCOUT", "CARRIER", "STANDARD", "MINER"):
+                if bank >= self.cost(cls):
+                    commands.append("S " + cls)
+                    return commands
+            return commands
+
+        late_cutoff = max(14, int(d_avg * 2.0 + 8))
+        if turns_left <= late_cutoff and not enemies_near_home:
+            return commands
+
+        # Pause non-emergency spawning briefly when saving for a high-value upgrade
+        saving_for_up = (
+            upgrade is None
+            and not enemies_near_home
+            and miners >= 6
+            and (want_save_combat_cost > 0 or (want_save_eco_cost > 0 and self.level("CARGO") < 3))
+        )
+        if saving_for_up:
+            return commands
+
+        want_std = self._want_standards(alive, def_rad)
+        far_workers = self._far_workers(max(7.0, min(13.0, (self.width + self.height) / 6.0)))
+        max_car = 5 if (self.width * self.height >= 1400) else 4
+        want_carriers = min(max_car, max(1, len(far_workers) // 3)) if (len(far_workers) >= 3 and miners >= 4 and turns_left > 55) else 0
+        max_total_scouts = 2 if (self.width * self.height >= 1400) else 1
+        want_scouts = 1 if (self.width * self.height >= 576 and turns_left > 75 and miners >= 2 and self.scouts_spawned < max_total_scouts) else 0
+
+        cls: Optional[str] = None
+        if enemies_near_home and counts["STANDARD"] < want_std:
+            cls = "STANDARD"
+        elif self.turn <= 4 and alive <= self.cfg.get("start_rovers", 2) + 1:
+            cls = "MINER" if bank >= self.cost("MINER") + emergency_reserve else None
+        elif counts["SCOUT"] < want_scouts:
+            cls = "SCOUT"
+        elif counts["CARRIER"] < want_carriers:
+            cls = "CARRIER"
+        elif counts["STANDARD"] < want_std and (self.turn >= 12 or self.enemy_aggressive or self.recent_losses(40) >= 1):
+            cls = "STANDARD"
+        else:
+            cap_m = self.class_capacity("MINER")
+            rate_m = max(1, self.class_mining_rate("MINER"))
+            gain_m = cap_m / self._cycle_turns(cap_m, rate_m, d_avg)
+            m_cost = self.cost("MINER")
+            max_miners = 18 if (self.width * self.height >= 1400) else 16
+            if miners < max_miners and gain_m * max(0, turns_left - 8) >= 1.35 * m_cost:
+                cls = "MINER"
+
+        if cls is not None:
+            price = self.cost(cls)
+            if bank >= price + emergency_reserve or (enemies_near_home and cls == "STANDARD" and bank >= price + min_cost):
+                commands.append("S " + cls)
+        return commands
+
+    def _home_occupied_after_moves(self, planned_rover_commands: Optional[List[str]]) -> bool:
+        if any(e.pos == self.home for e in self.enemies):
+            return True
+        if planned_rover_commands is None:
+            return any(r.pos == self.home for r in self.rovers)
+        moving_ids: Set[int] = set()
+        rovers_by_id = {r.id: r for r in self.rovers}
+        for cmd in planned_rover_commands:
+            parts = cmd.split()
+            if len(parts) != 3 or parts[0] != "M":
+                continue
+            rid = int(parts[1])
+            rover = rovers_by_id.get(rid)
+            delta = DIR_DELTA.get(parts[2])
+            if rover is None or delta is None:
+                continue
+            if not rover.stuck:
+                moving_ids.add(rid)
+            dest = (rover.x + delta[0], rover.y + delta[1])
+            dest = self.portals.get(dest, dest)
+            if dest == self.home:
+                return True
+        # Stationary friendly rover on home blocks spawn
+        return any(r.pos == self.home and r.id not in moving_ids for r in self.rovers)
+
+    def _planned_move_occupies_home(self, commands: List[str]) -> bool:
+        rovers = {rover.id: rover for rover in self.rovers}
+        for command in commands:
+            parts = command.split()
+            if len(parts) != 3 or parts[0] != "M":
+                continue
+            rover = rovers.get(int(parts[1]))
+            direction = DIR_DELTA.get(parts[2])
+            if rover is None or direction is None:
+                continue
+            destination = (rover.x + direction[0], rover.y + direction[1])
+            destination = self.portals.get(destination, destination)
+            if destination == self.home:
+                return True
+        return False
+
+    # ------------------------------------------------------------------ combat & rover actions

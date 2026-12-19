@@ -1,0 +1,253 @@
+    def rover_commands(self) -> List[str]:
+        self._turn_start = time.perf_counter()
+        turn_ms = self.cfg.get("turn_ms", 250)
+        self._turn_deadline = self._turn_start + max(0.04, (turn_ms / 1000.0) * 0.55)
+
+        self._enemy_cells = {e.pos for e in self.enemies}
+        self._compute_turret_danger()
+        self._compute_home_field()
+
+        commands: List[str] = []
+        occupied_now: Set[Coord] = {r.pos for r in self.rovers + self.enemies}
+        reserved: Set[Coord] = set()
+        planned_from: Dict[Coord, Coord] = {}
+        claimed: Set[Coord] = set()
+        damage_assigned: Dict[int, int] = {}
+
+        # Track moves for next turn's bounce/warning checks
+        prev_positions = {r.id: r.pos for r in self.rovers}
+        self.last_moves = {}
+        self._scan_spent_this_turn = 0
+        self._carrier_count = sum(1 for r in self.rovers if r.cls == "CARRIER")
+        far_thresh = max(7.0, min(13.0, (self.width + self.height) / 6.0))
+        car_target, claimed_miners = self._assign_carriers(far_thresh)
+        atk_map = self._assign_attacks()
+        ore_items = self._known_ore_items()
+        enemy_threat = self._build_enemy_threat_set()
+        attack_range = self.cfg.get("attack_range", 1)
+        deposit_range = self.cfg.get("deposit_range", 1)
+        transfer_range = self.cfg.get("transfer_range", 1)
+        remaining = self.max_turns - self.turn
+
+        # Priority order: clear vault tile first, then Carriers (so miners know stationary carriers), then combat, scouts, loaded workers
+        ordered = sorted(
+            self.rovers,
+            key=lambda r: (
+                0 if r.pos == self.home else 1,
+                0 if r.cls == "CARRIER" else 1,
+                0 if any(self.manhattan(r.pos, e.pos) <= attack_range for e in self.enemies) else 1,
+                0 if r.cls == "SCOUT" else 1,
+                -r.cargo / max(1, self.capacity(r)),
+                r.id,
+            ),
+        )
+
+        # Track processed stationary carriers so miners never transfer to a carrier that moves out of range
+        processed_carriers: Set[int] = set()
+        carrier_moves: Set[int] = set()
+        carrier_incoming: Dict[int, int] = {}
+        rovers_by_id = {r.id: r for r in self.rovers}
+
+        for rover in ordered:
+            pos = rover.pos
+            # 1. Immediate coordinated focus-fire attack
+            target_eid = atk_map.get(rover.id)
+            if target_eid is not None:
+                commands.append(f"A {rover.id} {target_eid}")
+                if rover.cls == "CARRIER":
+                    processed_carriers.add(rover.id)
+                continue
+
+            capacity = self.capacity(rover)
+            room = capacity - rover.cargo
+            rate = self.mining_rate(rover)
+            in_deposit_range = self.manhattan(pos, self.home) <= deposit_range
+            home_d = self._home_dist.get(pos, float(self.manhattan(pos, self.home)))
+
+            # 2. Endgame cargo flush
+            should_flush = rover.cargo > 0 and not in_deposit_range and remaining <= home_d * 1.15 + 4
+            if should_flush:
+                d_name = self._step_toward_home(rover, occupied_now, reserved, planned_from, allow_vault=True)
+                if d_name is not None:
+                    commands.append(f"M {rover.id} {d_name}")
+                    if rover.cls == "CARRIER":
+                        carrier_moves.add(rover.id)
+                        processed_carriers.add(rover.id)
+                    continue
+
+            # 3. Carrier logic
+            if rover.cls == "CARRIER":
+                processed_carriers.add(rover.id)
+                mid = car_target.get(rover.id)
+                target_miner = rovers_by_id.get(mid) if mid is not None else None
+                ret_ratio = 0.65 if self.enemy_aggressive else 0.72
+                should_ret_c = (
+                    rover.cargo >= capacity * ret_ratio
+                    or (rover.cargo >= capacity * 0.35 and (target_miner is None or target_miner.cargo < 15))
+                    or (rover.cargo > 0 and target_miner is None)
+                )
+                if should_ret_c and not in_deposit_range:
+                    d_name = self._step_toward_home(rover, occupied_now, reserved, planned_from, allow_vault=True)
+                    if d_name is not None:
+                        commands.append(f"M {rover.id} {d_name}")
+                        carrier_moves.add(rover.id)
+                        continue
+                coin_t = self._pick_coin_target(rover, enemy_threat)
+                if coin_t is not None and room >= 15:
+                    d_name = self._move_to(rover, coin_t, occupied_now, reserved, planned_from)
+                    if d_name is not None:
+                        self.coin_claims[rover.id] = coin_t
+                        commands.append(f"M {rover.id} {d_name}")
+                        carrier_moves.add(rover.id)
+                        continue
+                if target_miner is not None:
+                    if self.manhattan(pos, target_miner.pos) <= transfer_range:
+                        continue
+                    adj_cands = [
+                        (target_miner.x + dx, target_miner.y + dy)
+                        for _, dx, dy in DIRS
+                        if self.in_bounds((target_miner.x + dx, target_miner.y + dy))
+                        and self._effective_tile((target_miner.x + dx, target_miner.y + dy)) not in ("#", "H")
+                        and (target_miner.x + dx, target_miner.y + dy) not in self._turret_danger
+                    ]
+                    goal_c = min(adj_cands, key=lambda p: self.manhattan(pos, p), default=target_miner.pos)
+                    d_name = self._move_to(rover, goal_c, occupied_now, reserved, planned_from)
+                    if d_name is not None:
+                        commands.append(f"M {rover.id} {d_name}")
+                        carrier_moves.add(rover.id)
+                    continue
+                if pos == self.home or home_d > 6:
+                    d_name = self._step_toward_home(rover, occupied_now, reserved, planned_from, allow_vault=False)
+                    if d_name is not None:
+                        commands.append(f"M {rover.id} {d_name}")
+                        carrier_moves.add(rover.id)
+                continue
+
+            # 4. Evade immediate Standard threat for non-combat units
+            if rover.cls in ("MINER", "SCOUT") and pos in enemy_threat and not in_deposit_range:
+                foes_near = sum(1 for e in self.enemies if self.manhattan(e.pos, pos) <= 2 and e.cls == "STANDARD")
+                allies_near = sum(1 for a in self.rovers if a.cls == "STANDARD" and self.manhattan(a.pos, pos) <= 2)
+                if foes_near > allies_near and (rover.cargo >= 25 or rover.hp <= 70):
+                    d_name = self._step_toward_home(rover, occupied_now, reserved, planned_from)
+                    if d_name is not None:
+                        commands.append(f"M {rover.id} {d_name}")
+                        continue
+
+            # 5. Scout logic: scan + explore
+            if rover.cls == "SCOUT":
+                if self._want_scan(rover):
+                    commands.append(f"R {rover.id}")
+                    self._mark_scanned(pos)
+                    self.scans_done += 1
+                    self.last_scan_turn = self.turn
+                    self._scan_spent_this_turn += self.cfg.get("scan_cost", 25)
+                    continue
+                coin_t = self._pick_coin_target(rover, enemy_threat)
+                if coin_t is not None:
+                    d_name = self._move_to(rover, coin_t, occupied_now, reserved, planned_from)
+                    if d_name is not None:
+                        self.coin_claims[rover.id] = coin_t
+                        commands.append(f"M {rover.id} {d_name}")
+                        continue
+                exp_t = self._pick_explore_target(rover, claimed)
+                if exp_t is not None:
+                    claimed.add(exp_t)
+                    d_name = self._move_to(rover, exp_t, occupied_now, reserved, planned_from)
+                    if d_name is not None:
+                        commands.append(f"M {rover.id} {d_name}")
+                        continue
+
+            # 6. Miner -> Carrier cargo transfer (only to already-processed stationary carriers)
+            if rover.cargo >= max(20, int(capacity * 0.40)):
+                buddy = None
+                for c in self.rovers:
+                    if c.cls != "CARRIER" or c.id == rover.id or c.id not in processed_carriers or c.id in carrier_moves:
+                        continue
+                    if self.manhattan(pos, c.pos) <= transfer_range:
+                        inc = carrier_incoming.get(c.id, 0)
+                        if self.capacity(c) - (c.cargo + inc) >= min(rover.cargo, 20):
+                            buddy = c
+                            break
+                if buddy is not None:
+                    amt = min(rover.cargo, self.capacity(buddy) - (buddy.cargo + carrier_incoming.get(buddy.id, 0)))
+                    commands.append(f"T {rover.id} {buddy.id} {amt}")
+                    carrier_incoming[buddy.id] = carrier_incoming.get(buddy.id, 0) + amt
+                    continue
+
+            # 7. Standard combat / patrol / raid before mining
+            if rover.cls == "STANDARD":
+                d_name = self._standard_combat_move(rover, occupied_now, reserved, planned_from)
+                if d_name is not None:
+                    commands.append(f"M {rover.id} {d_name}")
+                    continue
+
+            # 8. Return full cargo (only wait for carrier if carrier is actually close)
+            current_ore = self.ore.get(pos, 0)
+            nearly_full = room <= 0 or (rover.cargo * 100 >= capacity * 84 and (current_ore <= 0 or room > rate))
+            if rover.cargo > 0 and not in_deposit_range and nearly_full:
+                if rover.id in claimed_miners and home_d > far_thresh and room <= 0:
+                    carrier_close = any(
+                        cid for cid, mid in car_target.items()
+                        if mid == rover.id and cid in rovers_by_id and self.manhattan(pos, rovers_by_id[cid].pos) <= 5
+                    )
+                    if carrier_close:
+                        continue
+                d_name = self._step_toward_home(rover, occupied_now, reserved, planned_from, allow_vault=True)
+                if d_name is not None:
+                    commands.append(f"M {rover.id} {d_name}")
+                    continue
+
+            # 9. Mine current tile if profitable (accounting for step-5 coin pickup)
+            room_after_coins = room - min(room, self.coins.get(pos, 0))
+            if current_ore > 0 and room_after_coins > 0 and rate > 0:
+                commands.append(f"X {rover.id}")
+                claimed.add(pos)
+                continue
+
+            # 10. Coin pickup nearby
+            coin_t = self._pick_coin_target(rover, enemy_threat)
+            if coin_t is not None:
+                d_name = self._move_to(rover, coin_t, occupied_now, reserved, planned_from)
+                if d_name is not None:
+                    self.coin_claims[rover.id] = coin_t
+                    commands.append(f"M {rover.id} {d_name}")
+                    continue
+
+            # 11. Route to best ore target or explore
+            target = self._pick_ore_target(rover, claimed, ore_items, enemy_threat)
+            if target is not None:
+                claimed.add(target)
+                self.assignments[rover.id] = target
+            else:
+                target = self._pick_explore_target(rover, claimed)
+                if target is not None:
+                    claimed.add(target)
+                    self.assignments.pop(rover.id, None)
+
+            if target is not None:
+                if (
+                    rover.cls in ("MINER", "STANDARD")
+                    and self.manhattan(pos, target) <= 5
+                    and self._want_scan(rover, target)
+                ):
+                    commands.append(f"R {rover.id}")
+                    self._mark_scanned(pos)
+                    self.scans_done += 1
+                    self.last_scan_turn = self.turn
+                    self._scan_spent_this_turn += self.cfg.get("scan_cost", 25)
+                    continue
+                d_name = self._move_to(rover, target, occupied_now, reserved, planned_from)
+                if d_name is not None:
+                    commands.append(f"M {rover.id} {d_name}")
+                    continue
+
+            # Clear home tile if idle on vault
+            if pos == self.home and not rover.stuck:
+                for dn, dx, dy in DIRS:
+                    if self._commit_move(rover, dn, occupied_now, reserved, planned_from):
+                        commands.append(f"M {rover.id} {dn}")
+                        break
+
+        self.prev_pos = prev_positions
+        return commands
+

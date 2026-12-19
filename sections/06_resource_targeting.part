@@ -1,0 +1,242 @@
+    def _known_ore_items(self) -> List[Tuple[Coord, int, bool]]:
+        items: List[Tuple[Coord, int, bool]] = []
+        for pos, amount in self.ore.items():
+            if amount > 0 and self.tile.get(pos) not in ("#", "H"):
+                items.append((pos, amount, True))
+        if self.sym_enabled:
+            for pos, amount in self.inferred_ore.items():
+                if amount > 0 and pos not in self.tile and self._effective_tile(pos) not in ("#", "H"):
+                    items.append((pos, amount, False))
+        return items
+
+    def _avg_ore_dist(self) -> float:
+        dists: List[float] = []
+        for pos in self.assignments.values():
+            d = self._home_dist.get(pos)
+            if d is not None and d < INF:
+                dists.append(d)
+        if not dists:
+            near = sorted(
+                d for pos, amt in self.ore.items()
+                if amt >= 15 for d in [self._home_dist.get(pos, INF)] if d < INF
+            )[:4]
+            if near:
+                return max(4.0, sum(near) / len(near))
+            return max(5.0, (self.width + self.height) * 0.14)
+        return max(4.0, sum(dists) / len(dists))
+
+    def _far_workers(self, far_thresh: float) -> List[Rover]:
+        res: List[Rover] = []
+        for r in self.rovers:
+            if r.cls not in ("MINER", "STANDARD"):
+                continue
+            tgt = self.assignments.get(r.id, r.pos)
+            hd = self._home_dist.get(tgt, float(self.manhattan(tgt, self.home)))
+            if hd > far_thresh:
+                res.append(r)
+        return res
+
+    def _cycle_turns(self, cap: int, rate: int, dist_home: float) -> float:
+        r_eff = max(0.5, float(rate))
+        c_eff = max(1.0, float(cap))
+        return math.ceil(c_eff / r_eff) + 2.0 * dist_home + 2.0
+
+    def _want_standards(self, alive: int, def_rad: int) -> int:
+        threats = sum(1 for e in self.enemies if self.manhattan(e.pos, self.home) <= def_rad)
+        peak_estd = self.enemy_std_peak(40)
+        ew_lvl = max(self.enemy_max_level("WEAPON"), self.enemy_max_level("ARMOR"))
+        base = 2 if (self.turn >= 18 and alive >= 4) else 1
+        if peak_estd >= 3 or ew_lvl >= 1 or self.recent_losses(40) >= 2:
+            base = max(base, min(12, int(math.ceil(1.1 * peak_estd)) + 1))
+        if self.enemy_aggressive:
+            base = max(base, min(14, int(0.32 * alive)))
+        if threats > 0:
+            base = max(base, threats + 2)
+        return min(base, max(2, int(0.45 * alive) + 1))
+
+    def best_resource(
+        self,
+        rover: Rover,
+        distances: Dict[Coord, int],
+        claimed: Set[Coord],
+    ) -> Optional[Coord]:
+        room = self.capacity(rover) - rover.cargo
+        if room <= 0:
+            return None
+        candidates: List[Tuple[float, Coord]] = []
+        for pos, amount in self.ore.items():
+            if amount <= 0 or self.tile.get(pos) in ("#", "H") or pos not in distances:
+                continue
+            age = self.turn - self.seen.get(pos, self.turn)
+            if age > 120:
+                continue
+            available = min(amount, room)
+            freshness = max(0.2, 1.0 - age / 150.0)
+            travel = distances[pos] / 10.0
+            score = available * freshness / (1.0 + travel)
+            if pos in claimed:
+                score *= 0.35
+            if self.assignments.get(rover.id) == pos:
+                score *= 1.12
+            candidates.append((score, pos))
+        for pos, amount in self.coins.items():
+            if amount <= 0 or pos not in distances:
+                continue
+            age = self.turn - self.seen.get(pos, self.turn)
+            if age > 30:
+                continue
+            score = min(amount, room) * max(0.2, 1.0 - age / 40.0) / (1.0 + distances[pos] / 10.0)
+            if pos in claimed:
+                score *= 0.25
+            candidates.append((score, pos))
+        return max(candidates, key=lambda item: (item[0], -item[1][1], -item[1][0]))[1] if candidates else None
+
+    def _pick_ore_target(
+        self,
+        rover: Rover,
+        claimed: Set[Coord],
+        ore_items: List[Tuple[Coord, int, bool]],
+        enemy_threat: Set[Coord],
+    ) -> Optional[Coord]:
+        cap = self.capacity(rover)
+        room = cap - rover.cargo
+        if room <= 0:
+            return None
+        rate = max(1, self.mining_rate(rover))
+
+        # Keep existing assignment if still strong and uncontested
+        cur = self.assignments.get(rover.id)
+        if cur is not None:
+            cur_ore = self.ore.get(cur, 0)
+            if (
+                cur_ore > 0
+                and self._effective_tile(cur) not in ("#", "H")
+                and cur not in self._enemy_cells
+                and (cur == rover.pos or cur not in claimed)
+                and (rover.cls == "STANDARD" or cur not in enemy_threat)
+            ):
+                return cur
+
+        r_home = self._home_dist.get(rover.pos, float(self.manhattan(rover.pos, self.home)))
+        best: Optional[Coord] = None
+        best_score = -1.0
+        for pos, amount, direct in ore_items:
+            if pos in self._turret_danger or pos in self._enemy_cells:
+                continue
+            if pos in claimed and pos != rover.pos:
+                continue
+            age = self.turn - self.seen.get(pos, self.turn) if direct else 10
+            if age > 140:
+                continue
+            hd = self._home_dist.get(pos, INF)
+            if hd >= INF:
+                continue
+            amt = float(min(amount, room))
+            if not direct:
+                amt *= 0.65
+            if amt <= 0:
+                continue
+            man_d = float(self.manhattan(rover.pos, pos))
+            travel = max(man_d, abs(hd - r_home)) if not self.portals else min(man_d, hd + r_home)
+            if self._effective_tile(pos) == "~":
+                travel += 1.0
+            mt = math.ceil(amt / rate)
+            # If a carrier is likely assisting far mines, amortize return distance
+            ret_factor = 0.65 if (hd > 8 and self._carrier_count > 0) else 1.0
+            trip = travel + mt + hd * ret_factor + 1.0
+            freshness = max(0.25, 1.0 - age / 160.0)
+            score = (rover.cargo + amt) * freshness / trip
+            if pos == cur:
+                score *= 1.15
+            if rover.cls != "STANDARD" and pos in enemy_threat:
+                score *= 0.25 if (self.enemy_aggressive or self.recent_losses(35) >= 2) else 0.45
+            if score > best_score:
+                best_score = score
+                best = pos
+        return best
+
+    def _pick_coin_target(self, rover: Rover, enemy_threat: Set[Coord]) -> Optional[Coord]:
+        room = self.capacity(rover) - rover.cargo
+        if room < 12 or rover.stuck:
+            return None
+        best: Optional[Coord] = None
+        best_score = 0.0
+        for pos, amount in self.coins.items():
+            if amount <= 0 or pos == rover.pos or pos in self._turret_danger or pos in self._enemy_cells:
+                continue
+            age = self.turn - self.seen.get(pos, self.turn)
+            if age > 25:
+                continue
+            if any(c == pos and rid != rover.id for rid, c in self.coin_claims.items()):
+                continue
+            d = self.manhattan(rover.pos, pos)
+            if d > 6:
+                continue
+            if rover.cls != "STANDARD" and pos in enemy_threat:
+                continue
+            val = min(amount, room)
+            if val < 15:
+                continue
+            sc = val / (d + 2.0)
+            if sc > best_score:
+                best_score = sc
+                best = pos
+        return best
+
+    def explore_target(self, distances: Dict[Coord, int], claimed: Set[Coord]) -> Optional[Coord]:
+        unknown = [
+            pos for pos in distances
+            if pos not in self.tile and pos not in claimed
+        ]
+        if not unknown:
+            unknown = [pos for pos in distances if pos not in self.tile]
+        if not unknown:
+            return None
+        return min(unknown, key=lambda pos: (distances[pos], pos[1], pos[0]))
+
+    def _pick_explore_target(self, rover: Rover, claimed: Set[Coord]) -> Optional[Coord]:
+        # Opportunistically probe nearby undiscovered portals with Scouts or empty workers
+        if rover.cargo < 20:
+            best_p: Optional[Coord] = None
+            best_pd = 99
+            for pos, t in self.tile.items():
+                if t == "P" and pos not in self.portals and pos not in claimed and pos not in self._turret_danger:
+                    d = self.manhattan(rover.pos, pos)
+                    if d <= (10 if rover.cls == "SCOUT" else 5) and d < best_pd:
+                        best_pd = d
+                        best_p = pos
+            if best_p is not None:
+                return best_p
+
+        cx, cy = self.width // 2, self.height // 2
+        best: Optional[Coord] = None
+        best_val = 1e18
+        step = 2 if (self.width * self.height >= 1400) else 1
+        if step == 2:
+            # Rotate the sampled parity so large-map frontiers on odd/even
+            # coordinate classes are eventually considered without scanning
+            # four times as many cells on every turn.
+            phase = (self.turn + rover.id) % 4
+            x_start = phase & 1
+            y_start = (phase >> 1) & 1
+        else:
+            x_start = y_start = 0
+        rx, ry = rover.pos
+        for y in range(y_start, self.height, step):
+            for x in range(x_start, self.width, step):
+                p = (x, y)
+                if p in self.tile or p in claimed or p in self._turret_danger or p in self.suspected_mines:
+                    continue
+                if self._effective_tile(p) == "#":
+                    continue
+                d = abs(x - rx) + abs(y - ry)
+                center_bias = 0.25 * (abs(x - cx) + abs(y - cy))
+                # Spread units slightly by rover id
+                spread = ((x * 7 + y * 13 + rover.id * 5) % 5) * 0.4
+                val = d + center_bias + spread
+                if val < best_val:
+                    best_val = val
+                    best = p
+        return best
+
+    # ------------------------------------------------------------------ team decisions

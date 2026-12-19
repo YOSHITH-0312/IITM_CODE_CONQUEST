@@ -1,0 +1,54 @@
+    def decide(self) -> List[str]:
+        rover_cmds = self.rover_commands()
+        team_cmds = self.team_commands(rover_cmds)
+        spent = 0
+        for cmd in team_cmds:
+            parts = cmd.split()
+            if parts[0] == "U" and len(parts) == 2:
+                spent += self.upgrade_cost(self.level(parts[1]) + 1)
+            elif parts[0] == "S":
+                cls = parts[1] if len(parts) > 1 else "STANDARD"
+                spent += self.cost(cls)
+                if cls == "SCOUT":
+                    self.scouts_spawned += 1
+        self.spent_last = spent
+        return team_cmds + rover_cmds
+
+
+def read_block(stream: TextIO) -> Optional[List[str]]:
+    lines: List[str] = []
+    for raw in stream:
+        line = raw.strip()
+        if line == "END":
+            return lines
+        if line:
+            lines.append(line)
+    return None
+
+
+def main() -> None:
+    init_lines = read_block(sys.stdin)
+    if init_lines is None:
+        return
+    try:
+        bot = Bot(init_lines)
+    except Exception as exc:
+        log(f"FATAL INIT: {exc!r}")
+        return
+    print("READY", flush=True)
+    while True:
+        turn_lines = read_block(sys.stdin)
+        if turn_lines is None:
+            return
+        try:
+            bot.read_turn(turn_lines)
+            cmds = bot.decide()
+            out = f"{bot.turn};{';'.join(cmds)}" if cmds else str(bot.turn)
+        except Exception as exc:
+            log(f"FATAL turn={bot.turn}: {exc!r}")
+            out = str(bot.turn)
+        print(out, flush=True)
+
+
+if __name__ == "__main__":
+    main()

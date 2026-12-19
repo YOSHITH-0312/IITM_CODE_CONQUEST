@@ -1,0 +1,79 @@
+    def level(self, name: str) -> int:
+        ps = self.players.get(self.me)
+        return ps.levels.get(name, 0) if ps else 0
+
+    def bank(self) -> int:
+        ps = self.players.get(self.me)
+        return ps.bank if ps else 0
+
+    def stat_percent(self, cls: str, stat: str) -> int:
+        if cls == "STANDARD":
+            return 100
+        defaults = {
+            "MINER": {"hp": 80, "cargo": 140, "mine": 200, "attack": 50},
+            "CARRIER": {"hp": 120, "cargo": 300, "mine": 0, "attack": 50},
+            "SCOUT": {"hp": 60, "cargo": 50, "mine": 50, "attack": 50},
+        }
+        fallback = defaults.get(cls, {}).get(stat, 100)
+        return self.cfg.get(cls.lower() + "_" + stat, fallback)
+
+    def max_hp(self, cls: str, armor_lvl: Optional[int] = None) -> int:
+        lv = self.level("ARMOR") if armor_lvl is None else armor_lvl
+        base = self.cfg.get("base_hp", 100) + self.cfg.get("up_hp", 40) * lv
+        return max(1, base * self.stat_percent(cls, "hp") // 100)
+
+    def capacity(self, rover: Rover) -> int:
+        return self.class_capacity(rover.cls)
+
+    def class_capacity(self, cls: str) -> int:
+        base = self.cfg.get("base_cargo", 60) + self.cfg.get("up_cargo", 30) * self.level("CARGO")
+        return max(1, base * self.stat_percent(cls, "cargo") // 100)
+
+    def mining_rate(self, rover: Rover) -> int:
+        return self.class_mining_rate(rover.cls)
+
+    def class_mining_rate(self, cls: str) -> int:
+        if cls == "CARRIER":
+            return 0
+        base = self.cfg.get("base_mine", 10) + self.cfg.get("up_mine", 5) * self.level("DRILL")
+        return base * self.stat_percent(cls, "mine") // 100
+
+    def attack_power(self, rover: Rover, weapon_lvl: Optional[int] = None) -> int:
+        return self.class_attack_power(rover.cls, weapon_lvl)
+
+    def class_attack_power(self, cls: str, weapon_lvl: Optional[int] = None) -> int:
+        lv = self.level("WEAPON") if weapon_lvl is None else weapon_lvl
+        base = self.cfg.get("base_attack", 20) + self.cfg.get("up_attack", 10) * lv
+        return base * self.stat_percent(cls, "attack") // 100
+
+    def sense_radius(self, cls: str) -> int:
+        bonus = 0 if cls == "STANDARD" else self.cfg.get(cls.lower() + "_sense", 2 if cls == "SCOUT" else 0)
+        return self.cfg.get("base_sense", 0) + self.cfg.get("up_sense", 1) * self.level("SENSOR") + bonus
+
+    def cost(self, cls: str) -> int:
+        key = "spawn_cost" if cls == "STANDARD" else cls.lower() + "_cost"
+        defaults = {"STANDARD": 100, "MINER": 115, "CARRIER": 75, "SCOUT": 70}
+        return self.cfg.get(key, defaults.get(cls, 100))
+
+    def upgrade_cost(self, next_level: int) -> int:
+        if next_level <= 3:
+            defaults = {1: 150, 2: 300, 3: 600}
+            return self.cfg.get(f"up_cost_{next_level}", defaults.get(next_level, 600))
+        c3 = self.cfg.get("up_cost_3", 600)
+        return c3 * (1 << (next_level - 3))
+
+    def recent_losses(self, window: int = 40) -> int:
+        cutoff = self.turn - window
+        return sum(1 for t in self.death_turns if t >= cutoff)
+
+    def enemy_max_level(self, name: str) -> int:
+        best = 0
+        for pid, ps in self.players.items():
+            if pid != self.me:
+                best = max(best, ps.levels.get(name, 0))
+        return best
+
+    def enemy_std_peak(self, window: int = 40) -> int:
+        cutoff = self.turn - window
+        return max((cnt for t, cnt in self.enemy_std_history if t >= cutoff), default=0)
+

@@ -1,0 +1,5 @@
+# Preserve release bytes across Windows and Linux checkouts.
+submission/bot.py -text
+submission/bot.cmd -text
+sections/*.part -text
+*.zip -text
